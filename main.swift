@@ -234,7 +234,13 @@ func unpack(_ p:Bytes,_ secret:Bytes,_ did:Bytes)throws->[String:Any]{
  guard let obj=try JSONSerialization.jsonObject(with:Data(clear)) as? [String:Any] else{throw Failure.protocolError}
  return obj
 }
-let hosts=["MiBedsideLamp2-7635.local","MiBedsideLamp2-A098.local"]
+func validHost(_ s:String)->Bool{
+ if s.lowercased().hasSuffix(".local") {return s.range(of:"^[a-zA-Z0-9-]{1,63}[.]local$",options:[.regularExpression,.caseInsensitive]) != nil}
+ let parts=s.split(separator:".",omittingEmptySubsequences:false)
+ let nums=parts.compactMap{UInt8($0)}
+ guard parts.count==4,nums.count==4 else{return false}
+ return nums[0]==10 || (nums[0]==192 && nums[1]==168) || (nums[0]==172 && (16...31).contains(nums[1]))
+}
 final class Lamp{
  var fd:Int32 = -1,did=Bytes(),stamp:UInt32=0,time=0.0,seq=Int.random(in:100...5000)
  let secret:Bytes
@@ -436,6 +442,7 @@ class Model:ObservableObject{
   metadata=Timer.scheduledTimer(withTimeInterval:3,repeats:true){[weak self] _ in self?.refresh()}
  }
 
+ @Published var addresses=UserDefaults.standard.stringArray(forKey:"lampAddresses") ?? ["",""]
  @Published var bpm=0
  @Published var alternate=true
  @Published var cycle=true
@@ -445,8 +452,11 @@ class Model:ObservableObject{
  @Published var confirmErase=false
  var tempo=Tempo(),count=0
  init(){
+  if addresses.count != 2 {addresses=["",""]}
   do {
-   if let pair=try vault.read(){keys=pair;saved=true;vaultInfo="Загружено из Связки ключей"}
+   if let pair=try vault.read(){
+    if addresses==["",""]{addresses=["MiBedsideLamp2-7635.local","MiBedsideLamp2-A098.local"]}
+    keys=pair;saved=true;real=UserDefaults.standard.bool(forKey:"useLamps");vaultInfo="Загружено из Связки ключей"}
   }catch{vaultInfo="Не удалось открыть Связку ключей";remember=false}
  }
  func savePair(_ values:[String]){
@@ -464,7 +474,7 @@ class Model:ObservableObject{
 
  @Published var mode=0; @Published var gain=9.0; @Published var speed=1.0; @Published var limit=94.0; @Published var real=false; @Published var demo=false; @Published var running=false
  @Published var bars=Frame().bars; @Published var lamps=[Light](repeating:Light(level:0,color:0),count:2)
- @Published var status="Выберите источник и нажмите «Старт»."
+ @Published var status="Для света включите «Управлять лампами»."
  var meter:Meter?,timer:Timer?,task:DispatchWorkItem?,frame=Frame(),phase=0,side=0
  var t=0.0,last=0.0,beat=0.0,age=0.0
  func stop(_ message:String="Остановлено. Свет остаётся в последнем состоянии."){
@@ -476,7 +486,10 @@ class Model:ObservableObject{
  @Published var reverse=false
  var devices=[Lamp]()
  func start(_ probe:Bool=false,verify:Bool=false){
+  if !probe && !verify {UserDefaults.standard.set(real,forKey:"useLamps")}
   if !real && !probe && !verify {run();return}
+  let hosts=addresses.map{$0.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()}
+  guard hosts.allSatisfy(validHost),hosts[0] != hosts[1] else {status="Укажите два разных локальных IP или имени .local";return}
   let secrets=keys.map{$0.trimmingCharacters(in:.whitespacesAndNewlines)},flag=DispatchWorkItem{}
   running=true;task=flag;status="Проверяю обе лампы…"
   DispatchQueue.global().async{
@@ -496,6 +509,7 @@ class Model:ObservableObject{
      guard !flag.isCancelled else{return}
      self.task=nil
      if probe{self.stop("Обе лампы ответили за "+String(ms)+" мс • без авторизации");return}
+     UserDefaults.standard.set(hosts,forKey:"lampAddresses")
      if self.remember && (try? vault.read()) != secrets.map({$0.lowercased()}) {self.savePair(secrets)}
      if verify{self.stop("Обе лампы подтвердили ключи.");return}
      self.lead=min(0.15,max(0.035,(ready.map{$0.rtt}.max() ?? 0.1)/2+0.025))
@@ -643,8 +657,11 @@ struct Main:View{
    }
    HStack{Picker("",selection:$m.demo){Text("Яндекс Музыка").tag(false);Text("Демо").tag(true)}.labelsHidden().frame(width:166);Spacer();Toggle("Управлять лампами",isOn:$m.real).toggleStyle(.switch)}.disabled(m.running)
    HStack{
-    ForEach(0..<2){i in SecureField(i==0 ? "Токен · 7635":"Токен · A098",text:$m.keys[i]).textFieldStyle(.roundedBorder)}
+    ForEach(0..<2){i in TextField("IP или .local · "+String(i+1),text:$m.addresses[i]).textFieldStyle(.roundedBorder)}
     Button("Сеть"){m.start(true)}
+   }.disabled(m.running)
+   HStack{
+    ForEach(0..<2){i in SecureField(i==0 ? "Токен · 1":"Токен · 2",text:$m.keys[i]).textFieldStyle(.roundedBorder)}
     Button("Проверить ключи"){m.start(verify:true)}
    }.disabled(m.running)
    HStack{
@@ -656,8 +673,8 @@ struct Main:View{
     Button("Отмена",role:.cancel){}
     Button("Удалить",role:.destructive){m.erasePair()}
    }
-   HStack{Toggle("7635 справа",isOn:$m.reverse).disabled(m.running);Spacer();Text("Цвет и чередование действуют в Bass").font(.caption).foregroundStyle(.secondary)}
-   HStack{Text(m.status).font(.callout).foregroundStyle(.secondary).lineLimit(3);Spacer();Button(m.running ? "Стоп":"Старт"){if m.running{m.stop()}else{m.start()}}.buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)}.frame(height:48)
+   HStack{Toggle("Первая справа",isOn:$m.reverse).disabled(m.running);Spacer();Text("Цвет и чередование действуют в Bass").font(.caption).foregroundStyle(.secondary)}
+   HStack{Text(m.status).font(.callout).foregroundStyle(.secondary).lineLimit(3);Spacer();Button(m.running ? "Стоп":(m.real ? "Запустить свет":"Предпросмотр")){if m.running{m.stop()}else{m.start()}}.buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)}.frame(height:48)
   }.padding(20).frame(width:660).background(Color(red:0.06,green:0.07,blue:0.12)).tint(mint).preferredColorScheme(.dark)
  }
 }
@@ -666,7 +683,7 @@ class Delegate:NSObject,NSApplicationDelegate{
  var window:NSWindow!
  func applicationDidFinishLaunching(_ notification:Notification){
   window=NSWindow(contentViewController:NSHostingController(rootView:Main(m:model)))
-  window.title="LightMusic Beat • 3.0";window.styleMask=[.titled,.closable,.miniaturizable];window.isReleasedWhenClosed=false
+  window.title="LightMusic Beat • 3.1";window.styleMask=[.titled,.closable,.miniaturizable];window.isReleasedWhenClosed=false
   model.monitor()
   window.center();window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
  }
@@ -694,6 +711,8 @@ if CommandLine.arguments.contains("--art-test"){
  dispatchMain()
 }
 if CommandLine.arguments.contains("--test"){
+ precondition(validHost("192.168.1.23") && validHost("lamp.local") && !validHost("8.8.8.8") && !validHost(""))
+
  var fc=Forecast()
  for i in 1...16{
   let now=Double(i)*0.5
