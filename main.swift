@@ -114,23 +114,40 @@ func coverPalette(_ img:CGImage)->[Int]{
 func attribute(_ e:AXUIElement,_ key:String)->CFTypeRef?{
  var val:CFTypeRef?;AXUIElementCopyAttributeValue(e,key as CFString,&val);return val
 }
+func trackNumber(_ link:String)->String?{
+ guard let c=URLComponents(string:link) else{return nil}
+ if let id=c.queryItems?.first(where:{$0.name=="trackId" || $0.name=="track-id"})?.value,Int64(id) != nil{return id}
+ let parts=c.path.split(separator:"/")
+ if let i=parts.lastIndex(of:"track"),i+1<parts.count,Int64(parts[i+1]) != nil{return String(parts[i+1])}
+ return nil
+}
+var preparedPlayer:pid_t = -1
 func currentTrack()->String?{
  guard AXIsProcessTrusted(),let app=NSRunningApplication.runningApplications(withBundleIdentifier:musicID).first else{return nil}
  let root=AXUIElementCreateApplication(app.processIdentifier)
  AXUIElementSetMessagingTimeout(root,0.35)
+ if preparedPlayer != app.processIdentifier{
+  preparedPlayer=app.processIdentifier
+  AXUIElementSetAttributeValue(root,"AXManualAccessibility" as CFString,kCFBooleanTrue)
+ }
  func children(_ e:AXUIElement)->[AXUIElement]{attribute(e,"AXChildren") as? [AXUIElement] ?? []}
- var remaining=180
+ var remaining=1600
+ var albumFallback:String?
  func search(_ e:AXUIElement,_ inPlayer:Bool,_ depth:Int)->String?{
-  guard remaining>0,depth<20 else{return nil}
+  guard remaining>0,depth<28 else{return nil}
   remaining-=1
   let desc=attribute(e,"AXDescription") as? String ?? ""
   let title=attribute(e,"AXTitle") as? String ?? ""
-  let player=inPlayer || [desc,title].contains(where:{["Плеер","Player"].contains($0)})
+  let player=inPlayer || [desc,title].contains(where:{["плеер","player"].contains($0.trimmingCharacters(in:.whitespacesAndNewlines).lowercased())})
   if player,attribute(e,"AXRole") as? String=="AXLink"{
    for field in ["AXURL","AXValue"]{
     let raw=attribute(e,field)
     let link=(raw as? URL)?.absoluteString ?? (raw as? String ?? "")
-    if let id=URLComponents(string:link)?.queryItems?.first(where:{$0.name=="trackId"})?.value,Int64(id) != nil{return id}
+    if let id=trackNumber(link){return id}
+    if let components=URLComponents(string:link),components.path=="/album",
+       let album=components.queryItems?.first(where:{$0.name=="albumId"})?.value,Int64(album) != nil{
+     albumFallback="album:"+album
+    }
    }
   }
   for child in children(e).reversed(){if let id=search(child,player,depth+1){return id}}
@@ -139,25 +156,57 @@ func currentTrack()->String?{
  for window in (attribute(root,"AXWindows") as? [AXUIElement]) ?? []{
   if let id=search(window,false,0){return id}
  }
- return nil
+ return albumFallback
 }
 struct Song{
  var name:String,artist:String,art:Data?,swatches:[Int],genre:String
 }
 let publicSession:URLSession={
- let c=URLSessionConfiguration.ephemeral
+ let c=URLSessionConfiguration.ephemeral;c.requestCachePolicy = .reloadIgnoringLocalCacheData
  c.httpShouldSetCookies=false;c.httpCookieStorage=nil;c.urlCredentialStorage=nil;c.timeoutIntervalForRequest=6
  return URLSession(configuration:c)
 }()
 func loadSong(_ id:String)async throws->Song{
- guard Int64(id) != nil,let url=URL(string:"https://api.music.yandex.net/tracks/"+id) else{throw Failure.invalid}
+ if id.hasPrefix("album:"){
+  let number=String(id.dropFirst(6))
+  guard Int64(number) != nil else{throw Failure.invalid}
+  if let result=try? await apiSong(number,isAlbum:true),result.art != nil{return result}
+  return try await pageSong(number,isAlbum:true)
+ }
+ guard Int64(id) != nil else{throw Failure.invalid}
+ let primary=try? await apiSong(id)
+ if let primary,primary.art != nil{return primary}
+ do{
+  let page=try await pageSong(id)
+  if var song=primary{song.art=page.art;song.swatches=page.swatches;return song}
+  return page
+ }catch{if let primary{return primary};throw error}
+}
+func pageSong(_ id:String,isAlbum:Bool=false)async throws->Song{
+ guard Int64(id) != nil,let url=URL(string:"https://music.yandex.ru/"+(isAlbum ? "album/":"track/")+id) else{throw Failure.invalid}
+ let (data,response)=try await publicSession.data(from:url)
+ guard (response as? HTTPURLResponse)?.statusCode==200,let html=String(data:data,encoding:.utf8) else{throw Failure.protocolError}
+ func meta(_ key:String)->String?{
+  guard let start=html.range(of:"property=\"og:"+key+"\" content=\"")?.upperBound,
+        let end=html[start...].firstIndex(of:"\"") else{return nil}
+  return String(html[start..<end]).replacingOccurrences(of:"&quot;",with:"\"").replacingOccurrences(of:"&#39;",with:"'").replacingOccurrences(of:"&amp;",with:"&")
+ }
+ guard let title=meta("title"),let image=meta("image"),let artist=meta("description")?.components(separatedBy:" • ").first else{throw Failure.protocolError}
+ return await withCover(Song(name:isAlbum ? "Альбом · "+title : title,artist:artist,art:nil,swatches:fallback,genre:""),image)
+}
+func apiSong(_ id:String,isAlbum:Bool=false)async throws->Song{
+ guard Int64(id) != nil,let url=URL(string:"https://api.music.yandex.net/"+(isAlbum ? "albums/":"tracks/")+id) else{throw Failure.invalid}
  let (data,_)=try await publicSession.data(from:url)
- guard let obj=try JSONSerialization.jsonObject(with:data) as? [String:Any],let row=(obj["result"] as? [[String:Any]])?.first,let title=row["title"] as? String else{throw Failure.protocolError}
+ guard let obj=try JSONSerialization.jsonObject(with:data) as? [String:Any],let row=isAlbum ? obj["result"] as? [String:Any] : (obj["result"] as? [[String:Any]])?.first,let title=row["title"] as? String else{throw Failure.protocolError}
  let album=(row["albums"] as? [[String:Any]])?.first
  let artists=(row["artists"] as? [[String:Any]])?.compactMap{$0["name"] as? String}.joined(separator:", ") ?? ""
- var song=Song(name:title,artist:artists,art:nil,swatches:fallback,genre:album?["genre"] as? String ?? "")
+ let song=Song(name:isAlbum ? "Альбом · "+title : title,artist:artists,art:nil,swatches:fallback,genre:album?["genre"] as? String ?? "")
  let path=(row["coverUri"] as? String ?? album?["coverUri"] as? String ?? "").replacingOccurrences(of:"%%",with:"200x200")
- if let cover=URL(string:"https://"+path),let host=cover.host,["avatars.yandex.net","music-avatars.music.yandex.net"].contains(host),let (bytes,_)=try? await publicSession.data(from:cover),bytes.count<3000000,let src=CGImageSourceCreateWithData(bytes as CFData,nil),let img=CGImageSourceCreateImageAtIndex(src,0,nil){
+ return await withCover(song,path.hasPrefix("https://") ? path : "https://"+path)
+}
+func withCover(_ input:Song,_ link:String)async->Song{
+ var song=input
+ if let cover=URL(string:link),cover.scheme=="https",let host=cover.host,["avatars.yandex.net","music-avatars.music.yandex.net"].contains(host),let (bytes,_)=try? await publicSession.data(from:cover),bytes.count<3000000,let src=CGImageSourceCreateWithData(bytes as CFData,nil),let img=CGImageSourceCreateImageAtIndex(src,0,nil){
   song.art=bytes;song.swatches=coverPalette(img)
  }
  return song
@@ -199,12 +248,25 @@ func analyze(_ a:[Float],_ b:[Float],_ rate:Double=48000)->Frame{
 struct Light:Equatable {var level:Int;var color:Int}
 let palette=["#7D52FFFF","#6CFF3DFF","#FFA955FF","#CCDBFFFF","#FFE0C4FF"]
 let colors=[Color.indigo,.green,.orange,.cyan,Color(red:1,green:0.83,blue:0.65)]
-let sides=["Левая","Правая"]
+struct LampEntry:Identifiable,Codable{
+ var id=UUID().uuidString
+ var host=""
+ var enabled=true
+ var secret=""
+ enum CodingKeys:String,CodingKey{case id,host,enabled}
+ static func initial(_ defaults:UserDefaults)->[LampEntry]{
+  if let data=defaults.data(forKey:"lampList"),let list=try? JSONDecoder().decode([LampEntry].self,from:data),!list.isEmpty,Set(list.map{$0.id}).count==list.count{return list}
+  let hosts=defaults.stringArray(forKey:"lampAddresses") ?? []
+  return ["",""].enumerated().map{i,h in
+   LampEntry(id:"original-\(i)",host:hosts.indices.contains(i) && !hosts[i].isEmpty ? hosts[i]:h)
+  }
+ }
+}
 import CommonCrypto
 import CryptoKit
 import Darwin
 typealias Bytes=[UInt8]
-enum Failure:String,Error {case network="Нет ответа miIO",auth="Проверьте токен и адрес",protocolError="Команда не поддерживается",invalid="Нужны два токена по 32 знака",cancelled="Остановлено"}
+enum Failure:String,Error {case network="Нет ответа miIO",auth="Проверьте токен и адрес",protocolError="Команда не поддерживается",invalid="Для каждой лампы нужен токен из 32 шестнадцатеричных знаков",cancelled="Остановлено"}
 func token(_ text:String)throws->Bytes{
  let b=Array(text.utf8)
  guard b.count==32 else{throw Failure.invalid}
@@ -292,29 +354,13 @@ final class Lamp{
   previous=l;previousRGB=rgb
  }
 }
-func pair(_ f:@escaping(Int)throws->Void)throws{
+func parallelLamps(_ size:Int,_ f:@escaping(Int)throws->Void)throws{
  let lock=NSLock()
  var problem:Error?
- DispatchQueue.concurrentPerform(iterations:2){i in
+ DispatchQueue.concurrentPerform(iterations:size){i in
   do{try f(i)}catch{lock.lock();problem=error;lock.unlock()}
  }
  if let problem{throw problem}
-}
-let modes=["Bass","Disco","Stereo","Ambient","Party"]
-func effects(_ f:Frame,_ mode:Int,_ gain:Double,_ limit:Double,_ phase:Int)->[Light]{
- let bass=f.bars.prefix(6).max() ?? 0
- let volume=(f.l+f.r)*0.5
- return (0...1).map{i in
-  var x=volume,c=(phase+i)%5
-  switch mode{
-  case 0:x=bass;c=0
-  case 1:x=max(volume,f.bars.max() ?? 0)
-  case 2:x=i==0 ? f.l:f.r;c=i==0 ? 0:2
-  case 3:x=volume*0.65;c=(phase/4+i)%2+3
-  default:x=(phase%2==i ? 1:0.14)*max(volume,bass);c=i==0 ? 1:0
-  }
-  return Light(level:Int(limit*(0.08+0.92*min(1,x*gain))),color:c)
- }
 }
 struct Pulse {
  var baseline=0.0,previous=0.0,hit = -2.0
@@ -333,30 +379,38 @@ import Security
 struct Vault {
  let service:String
  var query:[String:Any] {
-  [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:service,kSecAttrAccount as String:"7635 + A098",kSecAttrSynchronizable as String:false]
+  [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:service,kSecAttrSynchronizable as String:false]
  }
  struct Problem:Error {let code:OSStatus}
- func read()throws->[String]? {
+ func read()throws->[String:String]? {
   var q=query
   q[kSecReturnData as String]=true
   q[kSecMatchLimit as String]=kSecMatchLimitOne
   var result:CFTypeRef?
   let rc=SecItemCopyMatching(q as CFDictionary,&result)
   if rc==errSecItemNotFound{return nil}
-  guard rc==errSecSuccess,let d=result as? Data,d.count==32 else{throw Problem(code:rc)}
-  return [d.prefix(16),d.suffix(16)].map{$0.map{String(format:"%02x",$0)}.joined()}
+  guard rc==errSecSuccess,let d=result as? Data else{throw Problem(code:rc)}
+  return try Self.decode(d)
  }
- func save(_ pair:[String])throws{
-  guard pair.count==2 else{throw Failure.invalid}
-  let bytes=try pair.flatMap{try token($0)}
-  let value=[kSecValueData as String:Data(bytes)]
+ static func decode(_ d:Data)throws->[String:String]{
+  if d.count==32{
+   return ["original-0":d.prefix(16).map{String(format:"%02x",$0)}.joined(),"original-1":d.suffix(16).map{String(format:"%02x",$0)}.joined()]
+  }
+  return try JSONDecoder().decode([String:String].self,from:d)
+ }
+ func save(_ values:[String:String])throws{
+  guard !values.isEmpty else{throw Failure.invalid}
+  for value in values.values{_=try token(value)}
+  let bytes=try JSONEncoder().encode(values)
+  let value=[kSecValueData as String:bytes]
   var q=query
-  q[kSecAttrLabel as String]="LightMusic Beat • Xiaomi 7635 + A098"
+  q[kSecAttrAccount as String]="lamps"
+  q[kSecAttrLabel as String]="LightMusic Beat • Xiaomi"
   q[kSecValueData as String]=Data(bytes)
-  var rc=SecItemAdd(q as CFDictionary,nil)
-  if rc==errSecDuplicateItem {rc=SecItemUpdate(query as CFDictionary,value as CFDictionary)}
+  var rc=SecItemUpdate(query as CFDictionary,value as CFDictionary)
+  if rc==errSecItemNotFound {rc=SecItemAdd(q as CFDictionary,nil)}
   guard rc==errSecSuccess else{throw Problem(code:rc)}
-  guard try read()==pair.map({$0.lowercased()}) else{throw Problem(code:errSecDecode)}
+
  }
  func erase()throws{
   let rc=SecItemDelete(query as CFDictionary)
@@ -386,9 +440,9 @@ struct Tempo {
   return Int((60*Double(n)/total).rounded())
  }
 }
-func flash(_ count:Int,_ high:Bool,_ alternate:Bool,_ cycle:Bool,_ limit:Int)->[Light]{
- (0...1).map{i in
-  let lit=high && (!alternate || i==(max(1,count)-1)%2)
+func flash(_ count:Int,_ high:Bool,_ alternate:Bool,_ cycle:Bool,_ limit:Int,size:Int=2)->[Light]{
+ (0..<size).map{i in
+  let lit=high && (!alternate || i==(max(1,count)-1)%size)
   let c=cycle ? (max(1,count)-1)%palette.count:0
   return Light(level:lit ? limit:max(2,Int(Double(limit)*0.08)),color:c)
  }
@@ -396,109 +450,173 @@ func flash(_ count:Int,_ high:Bool,_ alternate:Bool,_ cycle:Bool,_ limit:Int)->[
 
 class Model:ObservableObject{
  @Published var song=Song(name:"Яндекс Музыка",artist:"Ожидаю плеер",art:nil,swatches:fallback,genre:"")
- @Published var useArt=true; @Published var anticipate=true
+ @Published var manualRGB=UserDefaults.standard.integer(forKey:"manualRGB")
+ @Published var useArt = !UserDefaults.standard.bool(forKey:"fixedColor"){
+  didSet{UserDefaults.standard.set(!useArt,forKey:"fixedColor");colorChanged=true}
+ }
+ var colorChanged=false
+ func pick(_ color:Color){
+  guard let c=NSColor(color).usingColorSpace(.sRGB) else{return}
+  func channel(_ v:CGFloat)->Int{Int((min(1,max(0,v))*255).rounded())}
+  manualRGB=max(1,(channel(c.redComponent)<<16) | (channel(c.greenComponent)<<8) | channel(c.blueComponent))
+  UserDefaults.standard.set(manualRGB,forKey:"manualRGB")
+  useArt=false
+ }
+  @Published var anticipate=true
  @Published var lead=0.075
  @Published var energy=0
- @Published var manual=""
  @Published var access=false
  var forecast=Forecast(),flashAt = -2.0
  var metadata:Timer?,searching=false,trackID="",pendingID=""
- var lastSeen=0.0
+ var lastSeen=0.0,missing=0,retryAfter=0.0,generation=0
+ func unavailable(){
+  missing+=1
+  if missing<3 && access{return}
+  if !trackID.isEmpty || !pendingID.isEmpty {generation+=1;trackID="";pendingID=""}
+  song=Song(name:"Яндекс Музыка",artist:access ? "Не виден текущий трек • вставьте ссылку":"Нужен доступ к плееру или ссылка на трек",art:nil,swatches:fallback,genre:"")
+ }
+ var previousArtwork:Data?
+ var diagnosis=""
+ func report(_ value:String){
+  if diagnosis != value{diagnosis=value;NSLog("BeatArtwork %@",value)}
+ }
  func refresh(){
   access=AXIsProcessTrusted()
   guard !searching else{return}
-  if !access {if trackID.isEmpty{song.artist="Нужен доступ к плееру или ссылка на трек"};return}
+  if !access {report("access denied");unavailable();return}
   searching=true
   DispatchQueue.global(qos:.utility).async{
    let id=currentTrack()
    DispatchQueue.main.async{
     self.searching=false
-    if let id{self.selectSong(id)}
-    else if self.trackID.isEmpty{self.song.artist="Откройте плеер или вставьте ссылку на трек"}
+    if let id{self.missing=0;self.selectSong(id)}
+    else{self.report("no player link");self.unavailable()}
    }
   }
  }
  func selectSong(_ id:String){
-  guard id != trackID,id != pendingID else{return}
+  let now=ProcessInfo.processInfo.systemUptime
+  if pendingID==id{return}
+  if id==trackID && (song.art != nil || now<retryAfter){if !pendingID.isEmpty{generation+=1;pendingID=""};return}
+  generation+=1
+  let request=generation
   pendingID=id
+  report(id.hasPrefix("album:") ? "loading album":"loading track")
+  if id != trackID{
+   song=Song(name:"Загружаю трек…",artist:"Яндекс Музыка",art:nil,swatches:fallback,genre:"")
+   trackID=id;forecast=Forecast();tempo=Tempo();bpm=0
+  }
   Task { @MainActor in
    let result=try? await loadSong(id)
-   guard self.pendingID==id else{return}
-   self.pendingID=""
+   guard self.generation==request else{return}
+   self.pendingID="";self.retryAfter=ProcessInfo.processInfo.systemUptime+12
    if let result{
-    self.trackID=id;self.song=result;self.forecast=Forecast();self.tempo=Tempo();self.bpm=0
-   }else{self.song=Song(name:"Нет данных трека",artist:"Резервная палитра",art:nil,swatches:fallback,genre:"");self.trackID=""}
+    if let art=result.art{
+     if let old=self.previousArtwork{self.report(old==art ? "same artwork":"changed artwork")}
+     self.previousArtwork=art
+    }
+    self.song=result;self.colorChanged=true;self.report(result.art==nil ? "missing art":"art ready")}
+   else{self.report("metadata failed");self.song=Song(name:"Нет данных трека",artist:"Повтор через 12 секунд",art:nil,swatches:fallback,genre:"")}
   }
  }
- func fromLink(){
-  let s=manual.trimmingCharacters(in:.whitespacesAndNewlines)
-  let id=URLComponents(string:s)?.queryItems?.first(where:{$0.name=="trackId"})?.value ?? URL(string:s)?.lastPathComponent ?? s
-  guard Int64(id) != nil else{status="Вставьте ссылку на трек Яндекс Музыки.";return}
-  selectSong(id);manual=""
- }
- var swatches:[Int]{useArt ? song.swatches:fallback}
+ var chosen:Int{manualRGB==0 ? 0xff8844:manualRGB}
+ var swatches:[Int]{useArt ? song.swatches:Array(repeating:chosen,count:5)}
  func monitor(){
   refresh()
-  metadata=Timer.scheduledTimer(withTimeInterval:3,repeats:true){[weak self] _ in self?.refresh()}
+  metadata=Timer.scheduledTimer(withTimeInterval:2,repeats:true){[weak self] _ in self?.refresh()}
  }
 
- @Published var addresses=UserDefaults.standard.stringArray(forKey:"lampAddresses") ?? ["",""]
+ @Published var entries=LampEntry.initial(.standard){
+  didSet{
+   if let data=try? JSONEncoder().encode(entries){UserDefaults.standard.set(data,forKey:"lampList")}
+   resetLights()
+  }
+ }
+ var active:[LampEntry]{entries.filter{$0.enabled}}
+ func number(_ index:Int)->Int{
+  let order=entries.indices.filter{entries[$0].enabled}
+  guard order.indices.contains(index) else{return index+1}
+  return order[reverse ? order.count-index-1:index]+1
+ }
+ func resetLights(){lamps=Array(repeating:Light(level:0,color:0),count:active.count)}
+ func remove(_ id:String){
+  guard !running,entries.count>1 else{return}
+  entries.removeAll{$0.id==id}
+  if active.isEmpty{entries[0].enabled=true}
+ }
  @Published var bpm=0
  @Published var alternate=true
  @Published var cycle=true
  @Published var remember=true
  @Published var saved=false
- @Published var vaultInfo="Ключи пока не сохранены"
+ @Published var vaultInfo="Ключи загрузятся при подключении"
  @Published var confirmErase=false
  var tempo=Tempo(),count=0
+ var savedKeys:[String:String]?
  init(){
-  if addresses.count != 2 {addresses=["",""]}
-  do {
-   if let pair=try vault.read(){
-    if addresses==["",""]{addresses=["MiBedsideLamp2-7635.local","MiBedsideLamp2-A098.local"]}
-    keys=pair;saved=true;real=UserDefaults.standard.bool(forKey:"useLamps");vaultInfo="Загружено из Связки ключей"}
-  }catch{vaultInfo="Не удалось открыть Связку ключей";remember=false}
+  resetLights()
+  real=UserDefaults.standard.bool(forKey:"useLamps")
+  reverse=UserDefaults.standard.bool(forKey:"reverseLamps")
  }
- func savePair(_ values:[String]){
-  do{
-   try vault.save(values);saved=true;vaultInfo="Сохранено в Связке ключей"
-  }catch{vaultInfo="Ошибка записи в Связку ключей"}
+ func loadKeys()throws{
+  if savedKeys==nil{savedKeys=try vault.read() ?? [:]}
+  saved = !(savedKeys?.isEmpty ?? true)
+  vaultInfo=saved ? "Ключи загружены":"Нет сохранённых ключей"
  }
- func erasePair(){
+ func saveKeys(_ changes:[String:String]){
   do{
-   try vault.erase();keys=["",""];saved=false;remember=false;vaultInfo="Ключи удалены"
+   try loadKeys()
+   let updated=(savedKeys ?? [:]).merging(changes){_,new in new}
+   if updated != savedKeys{try vault.save(updated)}
+   savedKeys=updated;saved=true;vaultInfo="Сохранено в Связке ключей"
+  }catch{vaultInfo="Не удалось сохранить ключи"}
+ }
+ func eraseKeys(){
+  do{
+   try vault.erase();savedKeys=[:];for i in entries.indices{entries[i].secret=""};saved=false;remember=false;vaultInfo="Ключи удалены"
   }catch{vaultInfo="Связка ключей недоступна"}
  }
 
  var pulse=Pulse(),misses=0,retryAt=0.0,sentHigh=false,sendTime=0.0
 
- @Published var mode=0; @Published var gain=9.0; @Published var speed=1.0; @Published var limit=94.0; @Published var real=false; @Published var demo=false; @Published var running=false
- @Published var bars=Frame().bars; @Published var lamps=[Light](repeating:Light(level:0,color:0),count:2)
- @Published var status="Для света включите «Управлять лампами»."
- var meter:Meter?,timer:Timer?,task:DispatchWorkItem?,frame=Frame(),phase=0,side=0
- var t=0.0,last=0.0,beat=0.0,age=0.0
+ @Published var gain=9.0; @Published var speed=1.0; @Published var limit=94.0; @Published var real=false; @Published var demo=false; @Published var running=false
+ @Published var bars=Frame().bars; @Published var lamps=[Light]()
+ @Published var status="Настройки ламп доступны по кнопке ⚙."
+ var meter:Meter?,timer:Timer?,task:DispatchWorkItem?,frame=Frame()
+ var t=0.0,age=0.0
  func stop(_ message:String="Остановлено. Свет остаётся в последнем состоянии."){
   timer?.invalidate();timer=nil;task?.cancel();task=nil
   meter?.stop();energy=0
   devices=[];meter=nil;running=false;status=message;bars=Frame().bars
  }
- @Published var keys=["",""]
- @Published var reverse=false
+ @Published var reverse=false{didSet{UserDefaults.standard.set(reverse,forKey:"reverseLamps")}}
  var devices=[Lamp]()
  func start(_ probe:Bool=false,verify:Bool=false){
+  guard !running else{return}
+  let rows=active
+  guard !rows.isEmpty else{status="Включите хотя бы одну лампу";return}
   if !probe && !verify {UserDefaults.standard.set(real,forKey:"useLamps")}
   if !real && !probe && !verify {run();return}
-  let hosts=addresses.map{$0.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()}
-  guard hosts.allSatisfy(validHost),hosts[0] != hosts[1] else {status="Укажите два разных локальных IP или имени .local";return}
-  let secrets=keys.map{$0.trimmingCharacters(in:.whitespacesAndNewlines)},flag=DispatchWorkItem{}
-  running=true;task=flag;status="Проверяю обе лампы…"
+  let hosts=rows.map{$0.host.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()}
+  guard hosts.allSatisfy(validHost),Set(hosts).count==hosts.count else{status="Укажите разные локальные адреса активных ламп";return}
+  if !probe && remember && rows.contains(where:{$0.secret.isEmpty}){
+   do{try loadKeys()}catch{status="Нет доступа к Связке ключей";return}
+  }
+  let secrets=rows.map{row in
+   (row.secret.isEmpty && remember ? savedKeys?[row.id] ?? "" : row.secret).trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+  }
+  if !probe,let i=secrets.firstIndex(where:{(try? token($0))==nil}){
+   status="Проверьте токен лампы №\((entries.firstIndex{$0.id==rows[i].id} ?? i)+1)";return
+  }
+  let flag=DispatchWorkItem{}
+  running=true;task=flag;status="Проверяю лампы…"
   DispatchQueue.global().async{
    do{
-    let parsed=try probe ? [[],[]]:secrets.map{try token($0)}
+    let parsed=try probe ? Array(repeating:Bytes(),count:hosts.count):secrets.map{try token($0)}
     let start=ProcessInfo.processInfo.systemUptime
     let lock=NSLock()
-    var lamps=[Lamp?](repeating:nil,count:2)
-    try pair{i in
+    var lamps=[Lamp?](repeating:nil,count:hosts.count)
+    try parallelLamps(hosts.count){i in
      let lamp=try Lamp(hosts[i],parsed[i])
      if !probe {try lamp.check()}
      lock.lock();lamps[i]=lamp;lock.unlock()
@@ -508,10 +626,9 @@ class Model:ObservableObject{
     DispatchQueue.main.async{
      guard !flag.isCancelled else{return}
      self.task=nil
-     if probe{self.stop("Обе лампы ответили за "+String(ms)+" мс • без авторизации");return}
-     UserDefaults.standard.set(hosts,forKey:"lampAddresses")
-     if self.remember && (try? vault.read()) != secrets.map({$0.lowercased()}) {self.savePair(secrets)}
-     if verify{self.stop("Обе лампы подтвердили ключи.");return}
+     if probe{self.stop("Ответили лампы (\(hosts.count)) за "+String(ms)+" мс • без авторизации");return}
+     if self.remember{self.saveKeys(Dictionary(uniqueKeysWithValues:zip(rows.map{$0.id},secrets)))}
+     if verify{self.stop("Проверено ключей: \(ready.count)");return}
      self.lead=min(0.15,max(0.035,(ready.map{$0.rtt}.max() ?? 0.1)/2+0.025))
      self.devices=self.reverse ? Array(ready.reversed()):ready
      self.run()
@@ -522,7 +639,7 @@ class Model:ObservableObject{
   }
  }
  func run(){
-  forecast=Forecast();flashAt = -2;tempo=Tempo();count=0;bpm=0;pulse=Pulse();misses=0;retryAt=0;sentHigh=false;sendTime=0;frame=Frame();running=true;t=0;last=0;age=0;side=0;phase=0;beat=0
+  forecast=Forecast();flashAt = -2;tempo=Tempo();count=0;bpm=0;pulse=Pulse();misses=0;retryAt=0;sentHigh=false;sendTime=0;frame=Frame();running=true;t=0;age=0
   if demo {begin();return}
   status="Подключение Яндекс Музыки…"
   let m=Meter();meter=m
@@ -530,7 +647,7 @@ class Model:ObservableObject{
   do{try m.start();begin()}catch{stop(error.localizedDescription)}
  }
  func begin(){
-  status=real ? "Обе лампы авторизованы • miIO":"Предпросмотр • лампы не меняются"
+  status=real ? "Подключено ламп: \(devices.count)":"Предпросмотр • лампы не меняются"
   timer=Timer.scheduledTimer(withTimeInterval:0.05,repeats:true){[weak self] _ in self?.tick()}
  }
  func ingest(_ f:Frame){
@@ -540,14 +657,14 @@ class Model:ObservableObject{
   if pulse.update(f,now,gain,speed){
    bpm=tempo.add(now)
    if forecast.record(now,anticipate){count+=1;flashAt=now}
-   if mode==0{dispatchPulse(now)}
+   dispatchPulse(now)
   }
  }
  func dispatchPulse(_ now:Double){
   if anticipate && now-lastSeen<0.16 && forecast.early(now,lead){count+=1;flashAt=now}
   let high=now-flashAt<0.155
-  lamps=flash(count,high,alternate,cycle,Int(limit))
-  guard real,task==nil,now>=retryAt,(high != sentHigh || (high && now-sendTime>0.3) || misses>0) else{return}
+  lamps=flash(count,high,alternate,cycle,Int(limit),size:lamps.count)
+  guard real,task==nil,now>=retryAt,(colorChanged || high != sentHigh || (high && now-sendTime>0.3) || misses>0) else{return}
   sentHigh=high;sendTime=now;transmit()
  }
  func tick(){
@@ -560,25 +677,16 @@ class Model:ObservableObject{
   for i in bars.indices{bars[i]=max(bars[i]*0.83,min(1,frame.bars[i]*gain*2))}
   if demo{ingest(frame)}
   if ProcessInfo.processInfo.systemUptime-pulse.hit>2 && bpm != 0 {bpm=0}
-  if mode==0 {dispatchPulse(ProcessInfo.processInfo.systemUptime);return}
-  let active=frame.l+frame.r>0.0005
-  if active && t-beat>0.55/speed && (mode != 4 || (frame.bars.prefix(6).max() ?? 0)*gain>0.15){phase+=1;beat=t}
-  let next=effects(frame,mode,gain,limit,phase)
-  for i in 0...1 {
-   let a=mode==3 ? 0.06:min(1,0.4*speed)
-   lamps[i]=Light(level:min(Int(limit),Int((Double(lamps[i].level)*(1-a)+Double(next[i].level)*a).rounded())),color:next[i].color)
-  }
-  guard real,task==nil,t-last>0.34/speed else{return}
-  guard active else{status="Жду звук • свет без изменений";return}
-  if ProcessInfo.processInfo.systemUptime>=retryAt{transmit()}
+  dispatchPulse(ProcessInfo.processInfo.systemUptime)
  }
  func transmit(){
+  guard !devices.isEmpty,devices.count==lamps.count else{return}
   let rgb=swatches,targets=lamps,clients=devices,flag=DispatchWorkItem{}
-  last=t;task=flag
+  colorChanged=false;task=flag
   DispatchQueue.global().async{
    do{
-    try pair{i in if !flag.isCancelled{try clients[i].apply(targets[i],rgb[targets[i].color])}}
-    DispatchQueue.main.async{if !flag.isCancelled{self.task=nil;self.misses=0;self.lead=min(0.15,max(0.035,(clients.map{$0.rtt}.max() ?? 0.1)/2+0.025));self.status="Локальная связь • miIO • две лампы"}}
+    try parallelLamps(clients.count){i in if !flag.isCancelled{try clients[i].apply(targets[i],rgb[targets[i].color])}}
+    DispatchQueue.main.async{if !flag.isCancelled{self.task=nil;self.misses=0;self.lead=min(0.15,max(0.035,(clients.map{$0.rtt}.max() ?? 0.1)/2+0.025));self.status="Локальная связь • ламп: \(clients.count)"}}
    }catch{let msg=(error as? Failure)?.rawValue ?? "Ошибка ответа"
     let transient=(error as? Failure) == .network
     DispatchQueue.main.async{
@@ -593,89 +701,168 @@ class Model:ObservableObject{
   }
  }
 }
-struct TrackPanel:View{
+struct ColorSource:View{
  @ObservedObject var m:Model
  var body:some View{
-  VStack(spacing:7){
-   HStack(spacing:14){
-    if let d=m.song.art,let image=NSImage(data:d){Image(nsImage:image).resizable().frame(width:68,height:68).clipShape(RoundedRectangle(cornerRadius:10))}
-    else{Image(systemName:"music.note").font(.title).frame(width:68,height:68).background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:10))}
-    VStack(alignment:.leading,spacing:4){
-     Text(m.song.name).font(.headline).lineLimit(1)
-     Text(m.song.artist+(m.song.genre.isEmpty ? "":" · "+m.song.genre)).lineLimit(1).foregroundStyle(.secondary)
-     HStack(spacing:4){ForEach(0..<5){i in Capsule().fill(paint(m.swatches[i])).frame(width:30,height:7)};Text("Энергия \(m.energy)%").font(.caption).foregroundStyle(.secondary)}
-    }
-    Spacer()
-    VStack(alignment:.trailing){
-     Toggle("Обложка",isOn:$m.useArt)
-     Toggle("Прогноз",isOn:$m.anticipate)
-     Text("Упреждение ≈ \(Int(m.lead*1000)) мс").font(.caption).foregroundStyle(.secondary)
-    }.toggleStyle(.switch).controlSize(.small)
+  HStack(spacing:16){
+   Group{
+    if let data=m.song.art,let image=NSImage(data:data){
+     Image(nsImage:image).resizable().scaledToFill().accessibilityLabel("Обложка")
+    }else if !m.access{
+     Button{_=AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)} label:{
+      Image(systemName:"lock.open").font(.title2)
+     }.buttonStyle(.plain).help("Разрешить доступ к плееру")
+    }else{Image(systemName:"music.note").font(.title2).foregroundStyle(.secondary)}
+   }.frame(width:58,height:58).background(.white.opacity(0.07)).clipShape(RoundedRectangle(cornerRadius:10))
+   Picker("Источник цвета",selection:$m.useArt){
+    Text("По обложке").tag(true)
+    Text("Вручную").tag(false)
+   }.labelsHidden().pickerStyle(.segmented).frame(width:240)
+   if !m.useArt{
+    ColorPicker("Цвет ламп",selection:Binding(get:{paint(m.chosen)},set:{m.pick($0)}),supportsOpacity:false).labelsHidden().help("Выбрать цвет ламп")
    }
-   if m.song.art==nil{
-    HStack{TextField("Ссылка на трек или ID",text:$m.manual).onSubmit{m.fromLink()};Button("Загрузить"){m.fromLink()}
-     if !m.access{Button("Доступ к плееру"){_=AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)}}
-    }
-   }
+   Spacer()
   }
  }
 }
 
+struct LampSettings:View{
+ @ObservedObject var m:Model
+ @Environment(\.dismiss) var dismiss
+ var body:some View{
+  VStack(alignment:.leading,spacing:18){
+   HStack{
+    Label("Настройки ламп",systemImage:"lightbulb.2").font(.title2.bold())
+    Spacer()
+    Button("Готово"){dismiss()}.buttonStyle(.glassProminent).keyboardShortcut(.defaultAction)
+   }
+   VStack(spacing:16){
+    Toggle("Управлять лампами",isOn:$m.real)
+    Divider()
+    HStack{
+     Text("Активно: \(m.active.count) из \(m.entries.count)").foregroundStyle(.secondary)
+     Spacer()
+     Button{m.entries.append(LampEntry())}label:{Label("Добавить лампу",systemImage:"plus")}
+    }
+    ScrollView{
+     VStack(spacing:10){
+      ForEach($m.entries){$row in
+       HStack{
+        Toggle("Лампа \((m.entries.firstIndex{$0.id==row.id} ?? 0)+1)",isOn:$row.enabled)
+         .disabled(row.enabled && m.active.count==1).frame(width:126,alignment:.leading)
+        TextField("IP или .local",text:$row.host).frame(width:194)
+        SecureField("Токен",text:$row.secret)
+        Button{m.remove(row.id)}label:{Image(systemName:"minus.circle")}.buttonStyle(.plain)
+         .disabled(m.entries.count==1).help("Убрать из списка")
+       }.textFieldStyle(.roundedBorder)
+      }
+     }.padding(4)
+    }.frame(height:min(210,CGFloat(m.entries.count)*42+10))
+    HStack{Button("Проверить сеть"){m.start(true)};Button("Проверить ключи"){m.start(verify:true)};Spacer()}
+    Divider()
+    Toggle("Обратный порядок",isOn:$m.reverse).disabled(m.active.count<2)
+    Toggle("Запомнить после проверки",isOn:$m.remember)
+    HStack{
+     Text(m.vaultInfo).font(.callout).foregroundStyle(.secondary)
+     Spacer()
+     if m.saved{Button("Удалить",role:.destructive){m.confirmErase=true}}
+    }
+   }.toggleStyle(.switch).disabled(m.running)
+   .alert("Удалить все токены из Связки ключей?",isPresented:$m.confirmErase){
+    Button("Отмена",role:.cancel){}
+    Button("Удалить",role:.destructive){m.eraseKeys()}
+   }
+   Text(m.running && m.timer != nil ? "Остановите светомузыку, чтобы изменить настройки." : m.status).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+  }.padding(26).frame(width:600)
+ }
+}
 struct Main:View{
  @ObservedObject var m:Model
- let mint=Color(red:0.35,green:0.96,blue:0.8)
- func control(_ title:String,_ value:Binding<Double>,_ range:ClosedRange<Double>,_ display:String)->some View{
-  VStack{HStack{Text(title);Spacer();Text(display).foregroundStyle(mint).monospacedDigit()};Slider(value:value,in:range)}.frame(maxWidth:.infinity)
+ @State private var settings=false
+ @Environment(\.colorScheme) var scheme
+ var accent:Color{scheme == .dark ? .mint : .teal}
+ var backdrop:some View{
+  ZStack{
+   Color(nsColor:.windowBackgroundColor)
+   RadialGradient(colors:[paint(m.swatches[0]).opacity(0.36),.clear],center:.topLeading,startRadius:0,endRadius:525)
+   RadialGradient(colors:[paint(m.swatches[3]).opacity(0.29),.clear],center:.bottomTrailing,startRadius:0,endRadius:480)
+  }.ignoresSafeArea()
  }
- var body:some View{
-  VStack(spacing:10){
-   HStack{Image(systemName:"waveform").foregroundStyle(mint);Text("LightMusic Beat 3").bold();Spacer();Text(m.running ? "●  В работе":"○  Пауза").font(.body).foregroundStyle(mint)}.font(.title)
-   TrackPanel(m:m)
-   HStack(spacing:14){
-    ForEach(0..<2){i in
-     let l=m.lamps[i]
-     HStack{Circle().fill(paint(m.swatches[l.color])).opacity(0.25+0.0075*Double(l.level)).frame(width:26,height:26).shadow(color:paint(m.swatches[l.color]),radius:13);Text(sides[i]);Spacer();Text("\(l.level) %").monospacedDigit()}.padding().background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:16))
-    }
-   }
-   VStack{
-    HStack(alignment:.bottom,spacing:6){ForEach(0..<24){i in
-     Capsule().fill(LinearGradient(colors:[mint,.indigo],startPoint:.bottom,endPoint:.top)).frame(height:4+52*m.bars[i])
-    }}.frame(height:58,alignment:.bottom)
-    HStack{Text("55 Гц");Spacer();Text("440 Гц");Spacer();Text("3,5 кГц");Spacer();Text("11 кГц")}.foregroundStyle(.secondary).font(.caption)
-   }.padding().background(.black.opacity(0.23),in:RoundedRectangle(cornerRadius:16))
-   Picker("",selection:$m.mode){ForEach(0..<5){i in Text(modes[i]).tag(i)}}.labelsHidden().pickerStyle(.segmented)
+ func control(_ title:String,_ value:Binding<Double>,_ range:ClosedRange<Double>,_ display:String)->some View{
+  VStack(spacing:6){
+   HStack{Text(title);Spacer();Text(display).monospacedDigit().foregroundStyle(.secondary)}.font(.callout.weight(.medium))
+   Slider(value:value,in:range).accessibilityLabel(title)
+  }.frame(maxWidth:.infinity)
+ }
+ var spectrum:some View{
+  VStack(spacing:14){
    HStack{
-    Toggle("Цвет в такт",isOn:$m.cycle)
-    Toggle("По очереди",isOn:$m.alternate)
-    Spacer()
-    Text(m.bpm>0 ? "≈ \(m.bpm) BPM":"— BPM").font(.system(.title3,design:.rounded).bold()).monospacedDigit().foregroundStyle(mint)
-   }.toggleStyle(.switch).controlSize(.small)
+    ScrollView(.horizontal){
+     HStack(spacing:12){
+      ForEach(m.lamps.indices,id:\.self){i in
+       let l=m.lamps[i]
+       let color=paint(m.swatches[l.color])
+       let intensity=m.running ? min(1,Double(l.level)/max(1,m.limit)) : 0
+       Circle().fill(color).frame(width:14,height:14)
+        .shadow(color:color.opacity(0.65),radius:4)
+        .opacity(0.22+0.78*intensity)
+        .animation(.easeOut(duration:intensity>0.5 ? 0.045 : 0.16),value:intensity)
+        .accessibilityLabel("Лампа \(m.number(i))")
+        .accessibilityValue("\(l.level)%")
+      }
+     }.padding(.horizontal,5).padding(.vertical,7)
+    }.scrollIndicators(.hidden).frame(height:30)
+    Text(m.bpm>0 ? "\(m.bpm) BPM":"— BPM").font(.system(.headline,design:.rounded)).monospacedDigit()
+   }
+   LinearGradient(colors:[paint(m.swatches[0]),paint(m.swatches[2]),paint(m.swatches[4])],startPoint:.leading,endPoint:.trailing)
+    .frame(height:72).mask(alignment:.bottom){
+     HStack(alignment:.bottom,spacing:7){
+      ForEach(0..<24){i in Capsule().frame(height:4+68*m.bars[i])}
+     }
+    }
+   HStack{Text("55 Гц");Spacer();Text("440 Гц");Spacer();Text("3,5 кГц");Spacer();Text("11 кГц")}.font(.caption).foregroundStyle(.secondary)
+  }.padding(20).background(.thinMaterial,in:RoundedRectangle(cornerRadius:24))
+ }
+ var controls:some View{
+  VStack(spacing:18){
    HStack(spacing:24){
     control("Чувствительность",$m.gain,1...16,String(format:"%.1f",m.gain))
     control("Скорость",$m.speed,0.4...1.5,String(format:"%.1f×",m.speed))
     control("Предел яркости",$m.limit,15...100,"\(Int(m.limit)) %")
    }
-   HStack{Picker("",selection:$m.demo){Text("Яндекс Музыка").tag(false);Text("Демо").tag(true)}.labelsHidden().frame(width:166);Spacer();Toggle("Управлять лампами",isOn:$m.real).toggleStyle(.switch)}.disabled(m.running)
+   Divider()
    HStack{
-    ForEach(0..<2){i in TextField("IP или .local · "+String(i+1),text:$m.addresses[i]).textFieldStyle(.roundedBorder)}
-    Button("Сеть"){m.start(true)}
-   }.disabled(m.running)
-   HStack{
-    ForEach(0..<2){i in SecureField(i==0 ? "Токен · 1":"Токен · 2",text:$m.keys[i]).textFieldStyle(.roundedBorder)}
-    Button("Проверить ключи"){m.start(verify:true)}
-   }.disabled(m.running)
-   HStack{
-    Toggle("Запомнить после проверки",isOn:$m.remember).disabled(m.running)
+    Toggle("Динамический цвет",isOn:$m.cycle).disabled(!m.useArt)
     Spacer()
-    Text(m.vaultInfo).font(.caption).foregroundStyle(.secondary)
-    if m.saved {Button("Удалить"){m.confirmErase=true}.disabled(m.running)}
-   }.alert("Удалить оба токена из Связки ключей?",isPresented:$m.confirmErase){
-    Button("Отмена",role:.cancel){}
-    Button("Удалить",role:.destructive){m.erasePair()}
+    Toggle("По очереди",isOn:$m.alternate).disabled(m.lamps.count<2)
+    Spacer()
+    Toggle("Фикс задержки",isOn:$m.anticipate).help("Компенсация задержки ламп ≈ \(Int(m.lead*1000)) мс")
+   }.toggleStyle(.switch).controlSize(.small)
+  }.padding(20).glassEffect(.regular,in:RoundedRectangle(cornerRadius:26))
+ }
+ var body:some View{
+  VStack(spacing:16){
+   HStack{
+    Label("LightMusic Beat",systemImage:"waveform").font(.system(.title2,design:.rounded).bold())
+    Spacer()
+    Picker("Источник звука",selection:$m.demo){Text("Яндекс Музыка").tag(false);Text("Демо").tag(true)}.labelsHidden().pickerStyle(.menu).frame(width:158).disabled(m.running)
+    Button{settings=true} label:{Image(systemName:"gearshape").frame(width:24,height:24)}.buttonStyle(.glass).buttonBorderShape(.circle).help("Настройки ламп").accessibilityLabel("Настройки ламп").keyboardShortcut(",",modifiers:.command)
    }
-   HStack{Toggle("Первая справа",isOn:$m.reverse).disabled(m.running);Spacer();Text("Цвет и чередование действуют в Bass").font(.caption).foregroundStyle(.secondary)}
-   HStack{Text(m.status).font(.callout).foregroundStyle(.secondary).lineLimit(3);Spacer();Button(m.running ? "Стоп":(m.real ? "Запустить свет":"Предпросмотр")){if m.running{m.stop()}else{m.start()}}.buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)}.frame(height:48)
-  }.padding(20).frame(width:660).background(Color(red:0.06,green:0.07,blue:0.12)).tint(mint).preferredColorScheme(.dark)
+   HStack{
+    ColorSource(m:m)
+    Text(m.real ? "Активных ламп: \(m.lamps.count)":"Предпросмотр").font(.callout).foregroundStyle(.secondary)
+   }
+   spectrum
+   controls
+   HStack(spacing:16){
+    Text(m.status).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+    Spacer()
+    Button{if m.running{m.stop()}else{m.start()}} label:{
+     Label(m.running ? "Стоп":(m.real ? "Запустить свет":"Предпросмотр"),systemImage:m.running ? "stop.fill":"play.fill").fontWeight(.semibold).padding(.horizontal,8)
+    }.buttonStyle(.glassProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+   }.frame(height:48)
+  }.padding(24).frame(width:680).background(backdrop).tint(accent)
+   .sheet(isPresented:$settings){LampSettings(m:m)}
  }
 }
 class Delegate:NSObject,NSApplicationDelegate{
@@ -683,7 +870,10 @@ class Delegate:NSObject,NSApplicationDelegate{
  var window:NSWindow!
  func applicationDidFinishLaunching(_ notification:Notification){
   window=NSWindow(contentViewController:NSHostingController(rootView:Main(m:model)))
-  window.title="LightMusic Beat • 3.1";window.styleMask=[.titled,.closable,.miniaturizable];window.isReleasedWhenClosed=false
+  window.title="LightMusic Beat";window.titleVisibility = .hidden;window.titlebarAppearsTransparent=true;window.styleMask=[.titled,.closable,.miniaturizable];window.isReleasedWhenClosed=false
+  if CommandLine.arguments.contains("--request-player"){
+   _=AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
+  }
   model.monitor()
   window.center();window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
  }
@@ -694,23 +884,47 @@ if CommandLine.arguments.contains("--vault-test"){
  let store=Vault(service:"local.maksim.LightMusicBeat.test."+UUID().uuidString)
  do{
   defer{try? store.erase()}
-  let sample=[String(repeating:"ab",count:16),String(repeating:"cd",count:16)]
-  try store.save(sample)
-  try store.save(Array(sample.reversed()))
-  let match=try store.read()==Array(sample.reversed())
-  guard match else{exit(2)}
+  for n in [2,1,6]{
+   let sample=Dictionary(uniqueKeysWithValues:(0..<n).map{("lamp-\($0)",String(repeating:"ab",count:16))})
+   try store.save(sample)
+   let match=try store.read()==sample
+   guard match else{exit(2)}
+  }
   try store.erase()
   let empty=try store.read()==nil
   print(empty ? "Keychain add/update/read/delete PASS":"FAIL");exit(empty ? 0:1)
  }catch{print("Keychain test:",String(describing:error));exit(1)}
 }
+if CommandLine.arguments.contains("--switch-test"){
+ Task { @MainActor in
+  let model=Model()
+  var old:Data?
+  for id in ["112991742","album:11509371","112991742"]{
+   model.selectSong(id)
+   for _ in 0..<200 where !model.pendingID.isEmpty {try? await Task.sleep(nanoseconds:100_000_000)}
+   guard model.trackID==id,let art=model.song.art,NSImage(data:art) != nil,art != old else{exit(1)}
+   old=art
+  }
+  print("Artwork switch PASS");exit(0)
+ }
+ dispatchMain()
+}
 if CommandLine.arguments.contains("--art-test"){
  Task.detached{
-  do{let song=try await loadSong("69045093");print(song.name,song.genre,song.swatches.map{String(format:"%06x",$0)});exit(song.art==nil ? 1:0)}catch{print(error.localizedDescription);exit(1)}
+  do{let id=CommandLine.arguments.last.flatMap{Int64($0)}.map{String($0)} ?? "69045093"
+   let song:Song
+   if CommandLine.arguments.contains("--page"){song=try await pageSong(id)}
+   else if CommandLine.arguments.contains("--api"){song=try await apiSong(id)}
+   else{song=try await loadSong(id)}
+   print(song.name,song.genre,song.swatches.map{String(format:"%06x",$0)});exit(song.art==nil ? 1:0)}catch{print(error.localizedDescription);exit(1)}
  }
  dispatchMain()
 }
 if CommandLine.arguments.contains("--test"){
+ precondition(trackNumber("music-application://desktop/album/track?albumId=12&trackId=34")=="34")
+ precondition(trackNumber("https://music.yandex.ru/album/12/track/34")=="34")
+ precondition(trackNumber("https://music.yandex.ru/album/12")==nil)
+
  precondition(validHost("192.168.1.23") && validHost("lamp.local") && !validHost("8.8.8.8") && !validHost(""))
 
  var fc=Forecast()
@@ -738,8 +952,19 @@ if CommandLine.arguments.contains("--test"){
  let a=(0..<4800).map{Float(sin(Double($0)*2*Double.pi*55/48000)*0.2)}
  let f=analyze(a,a.map{_ in 0})
  precondition(f.bars[0]==f.bars.max() && f.r==0)
- precondition(effects(f,2,6,60,1)[0].level>effects(f,2,6,60,1)[1].level)
- for i in 0..<5 {for p in 0..<20{for l in effects(f,i,9,65,p){precondition(l.level<=65 && palette.indices.contains(l.color))}}}
+ for n in [1,2,3,8,24]{
+  for i in 1...n*2{
+   let result=flash(i,true,true,true,94,size:n)
+   precondition(result.count==n && result.filter{$0.level==94}.count==1 && result[(i-1)%n].level==94)
+   precondition(flash(i,true,false,true,94,size:n).allSatisfy{$0.level==94})
+  }
+ }
+ let legacy=try! Vault.decode(Data(repeating:171,count:32))
+ precondition(legacy["original-1"]==String(repeating:"ab",count:16))
+ let entry=LampEntry(host:"lamp.local",secret:"private-value")
+ let data=try! JSONEncoder().encode(entry)
+ precondition(!(String(decoding:data,as:UTF8.self).contains("private-value")))
+ print("Lamp counts, legacy keys and preferences PASS")
  let key=try! token("00112233445566778899aabbccddeeff"),did=word(1234)
  let pkt=try! seal(Array(#"{"id":42,"result":["ok"]}"#.utf8),key,did,123)
  let result=try! unpack(pkt,key,did)
